@@ -1,22 +1,20 @@
 #!/usr/bin/env bash
-# tm v11.2 — 1日のタスクタイマー（bash）
+# tm v11.6 — 1日のタスクタイマー（bash）
 # ------------------------------------------------------
-#  tm -w              当日ウォッチ表示（e=現在タスク終了して退出 / q=ウォッチ終了）
-#  tm -s [番号]       タスク開始（番号省略時は一覧から選択）。開始後は自動で -w
-#  tm -e              現在のタスクを終了
-#  tm -m [YYYY-MM]    指定月の月次集計（未指定は今月）
-#  tm -y [YYYY]       指定年度の年度集計（未指定は今年度）※年度開始月は TM_FY_START_MONTH
+#  tm -w              当日ウォッチ（[s] 切替 / [e] 終了して退出 / [q] ウォッチ終了）
+#  tm -s [番号]       タスク開始（一覧から選択も可）→ 自動で -w
+#  tm -e              現在のタスクを終了（ぶら下がりが複数ある場合は全て終了）
+#  tm -a [+/-分] [ID] 当日の合計を分単位で補正（ADJ行を追加 / 合計は0未満にならない）
+#  tm -m [YYYY-MM]    指定月のタスク別合計（未指定は今月）
+#  tm -y [YYYY]       指定年度のタスク別合計（未指定は今年度）※TM_FY_START_MONTH基準
 #
-# ログ: ./log/YYYY-MM/YYYY-MM-DD.log
-#       (epoch,iso,START|END,id,name)
-#
-# 依存: awk, tput, date
-# 任意: figlet（大きい文字の装飾に使用）/ column（表の整形）
+# ログ: ./log/YYYY-MM/YYYY-MM-DD.log (epoch,iso,START|END|ADJ,id,name[,delta_sec])
+# 依存: awk, tput, date / 任意: figlet, column
 # ------------------------------------------------------
 set -euo pipefail
 
 # =========================
-# 設定値（環境変数で上書き可）
+# 設定
 # =========================
 if [[ -n "${BASH_SOURCE[0]+x}" ]]; then SCRIPT_PATH="${BASH_SOURCE[0]}"; else SCRIPT_PATH="$0"; fi
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
@@ -24,17 +22,16 @@ SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 LOG_ROOT="$SCRIPT_DIR/log"
 TASKS_FILE="${TM_TASKS_FILE:-$SCRIPT_DIR/tasks.txt}"
 
-: "${TM_WATCH_INTERVAL:=1}"         # ウォッチ更新間隔（秒）
-: "${TM_BAR_WIDTH:=30}"             # 集計時のインジケータ幅
-: "${TM_BIG_TASK:=1}"               # 進行中タスク名を大きく表示（figlet）
+: "${TM_WATCH_INTERVAL:=1}"
+: "${TM_BAR_WIDTH:=30}"
+: "${TM_BIG_TASK:=1}"
 : "${TM_FIGLET_FONT_NAME:=standard}"
 : "${TM_FIGLET_FONT_TIME:=big}"
-: "${TM_TIME_GAP:=1}"               # 時刻の桁間スペース（figlet表示時）
-: "${TM_FIGLET_KERNING:=1}"         # figlet の -k（字詰め）
-: "${TM_CONFIG:=}"                  # 追加設定ファイル（任意）
-: "${TM_FY_START_MONTH:=4}"         # 年度の開始月（1〜12、デフォルト=4）
+: "${TM_TIME_GAP:=1}"
+: "${TM_FIGLET_KERNING:=1}"
+: "${TM_CONFIG:=}"
+: "${TM_FY_START_MONTH:=4}"
 
-# 設定ファイル読み込み
 load_config() {
   local candidates=()
   [[ -n "${TM_CONFIG:-}" ]] && candidates+=("$TM_CONFIG")
@@ -61,157 +58,141 @@ fi
 have_figlet() { command -v figlet >/dev/null 2>&1; }
 have_column() { command -v column >/dev/null 2>&1; }
 term_cols()   { tput cols 2>/dev/null || echo 120; }
-
 now_epoch()   { date +%s; }
 now_iso()     { date '+%Y-%m-%dT%H:%M:%S%z'; }
-
 month_dir_for(){ printf '%s\n' "$LOG_ROOT/$1"; }
 format_hms(){ local s=$1; ((s<0)) && s=0; printf '%02d:%02d:%02d' $((s/3600)) $(((s%3600)/60)) $((s%60)); }
-
-# ASCII判定（figletはASCII前提なので日本語名は素のまま）
-ascii_only(){
-  LC_ALL=C
-  local non; non=$(printf '%s' "$1" | tr -d '\040-\176' 2>/dev/null || true)
-  [[ -z "$non" ]]
-}
-
-# 文字間に等幅スペースを入れる（デジタル時計の可読性向上）
-space_chars(){
-  local s="$1" gap="${2:-0}"
-  ((gap<=0)) && { printf '%s' "$s"; return; }
-  local i len=${#s} pad out=""
-  printf -v pad '%*s' "$gap" ''
-  for ((i=0;i<len;i++)); do
-    out+="${s:i:1}"
-    ((i<len-1)) && out+="$pad"
-  done
-  printf '%s' "$out"
-}
-
-# figlet描画（安全にフォント指定）
-figlet_text(){ # $1=font $2=text
-  local font="$1" txt="$2" out
-  local opts=(-w "$(term_cols)")
-  [[ "${TM_FIGLET_KERNING}" == "1" ]] && opts+=(-k)
-  if [[ -n "$font" ]]; then
-    out=$(figlet "${opts[@]}" -f "$font" "$txt" 2>/dev/null) && { printf '%s\n' "$out"; return; }
-  fi
-  out=$(figlet "${opts[@]}" "$txt" 2>/dev/null) && { printf '%s\n' "$out"; return; }
-  printf '%s\n' "$txt"
-}
-
-# 指定カラムへ移動（1始まり）
+ascii_only(){ LC_ALL=C; local non; non=$(printf '%s' "$1" | tr -d '\040-\176' 2>/dev/null || true); [[ -z "$non" ]]; }
+space_chars(){ local s="$1" gap="${2:-0}"; ((gap<=0)) && { printf '%s' "$s"; return; }
+  local i len=${#s} pad out=""; printf -v pad '%*s' "$gap" ''
+  for ((i=0;i<len;i++)); do out+="${s:i:1}"; ((i<len-1)) && out+="$pad"; done; printf '%s' "$out"; }
+figlet_text(){ local font="$1" txt="$2" out; local opts=(-w "$(term_cols)"); [[ "${TM_FIGLET_KERNING}" == "1" ]] && opts+=(-k)
+  if [[ -n "$font" ]]; then out=$(figlet "${opts[@]}" -f "$font" "$txt" 2>/dev/null) && { printf '%s\n' "$out"; return; } fi
+  out=$(figlet "${opts[@]}" "$txt" 2>/dev/null) && { printf '%s\n' "$out"; return; }; printf '%s\n' "$txt"; }
 goto_col(){ printf '\033[%dG' "$1"; }
-
-# 幅に収める（超過時は…）
-fit_to_width(){ local s="$1" w="${2:-40}"
-  awk -v s="$s" -v w="$w" 'BEGIN{if(w<4)w=4; if(length(s)<=w){print s; exit} print substr(s,1,w-1)"…"}'
-}
-
-# フレームを画面に反映（ちらつき最小化）
-screen_present(){
-  local frame="$1" IFS=
-  tput cup 0 0 2>/dev/null || printf '\033[H'
-  while IFS= read -r line; do
-    printf '\r%s\033[K\n' "$line"
-  done <<< "$frame"
-  tput ed 2>/dev/null || printf '\033[J'
-}
-
+fit_to_width(){ local s="$1" w="${2:-40}"; awk -v s="$s" -v w="$w" 'BEGIN{if(w<4)w=4; if(length(s)<=w){print s; exit} print substr(s,1,w-1)"…"}'; }
+screen_present(){ local frame="$1" IFS=; tput cup 0 0 2>/dev/null || printf '\033[H'
+  while IFS= read -r line; do printf '\r%s\033[K\n' "$line"; done <<< "$frame"; tput ed 2>/dev/null || printf '\033[J'; }
 err(){  printf '%s[ERROR]%s %s\n' "$CERR" "$RESET" "$*" >&2; }
 info(){ printf '%s%s%s\n' "$C3" "$*" "$RESET"; }
 
 # =========================
 # ログ I/O
 # =========================
-today_log_path(){
-  local ym ymd dir
-  ym="$(date +%Y-%m)"
-  ymd="$(date +%Y-%m-%d)"
-  dir="$(month_dir_for "$ym")"
-  mkdir -p "$dir"
-  printf '%s\n' "$dir/$ymd.log"
-}
+today_log_path(){ local ym ymd dir; ym="$(date +%Y-%m)"; ymd="$(date +%Y-%m-%d)"; dir="$(month_dir_for "$ym")"; mkdir -p "$dir"; printf '%s\n' "$dir/$ymd.log"; }
+append_log(){ local f epoch iso; f="$(today_log_path)"; epoch="$(now_epoch)"; iso="$(now_iso)"; printf '%s,%s,%s,%s,%s\n' "$epoch" "$iso" "$1" "$2" "$3" >> "$f"; }
+append_adj(){ local f epoch iso; f="$(today_log_path)"; epoch="$(now_epoch)"; iso="$(now_iso)"; printf '%s,%s,ADJ,%s,%s,%s\n' "$epoch" "$iso" "$1" "$2" "$3" >> "$f"; }
 
-append_log(){ # $1=START|END $2=id $3=name
-  local f epoch iso
-  f="$(today_log_path)"
-  epoch="$(now_epoch)"
-  iso="$(now_iso)"
-  printf '%s,%s,%s,%s,%s\n' "$epoch" "$iso" "$1" "$2" "$3" >> "$f"
-}
-
-# 進行中タスク（当日）の取得（1件のみ）
-current_running_today(){
+# 実行中の全タスクを列挙（id|name|start_epoch を複数行）
+running_list_today(){
   local f; f="$(today_log_path)"; [[ -f "$f" ]] || return 0
-  awk -F, '{e=$1;a=$3;i=$4;n=$5}
-           a=="START"{st[i]=e;nm[i]=n}
-           a=="END"  && (i in st){delete st[i]}
-           END{for(i in st){printf "%s|%s|%s\n",i,nm[i],st[i];break}}' "$f"
+  awk -F, '{
+    e=$1; a=$3; id=$4; n=$5
+    if(a=="START"){st[id]=e; nm[id]=n}
+    else if(a=="END" && (id in st)){delete st[id]}
+  }
+  END{for(id in st) printf "%s|%s|%s\n", id, nm[id], st[id] }' "$f"
 }
 
-# 当日合計（進行中を含めて集計）
+# 最初の1件だけ（旧互換）
+current_running_today(){ running_list_today | head -n1; }
+
+# =========================
+# 当日集計（RUNNINGはそのIDにのみ加算、合計は0未満にしない）
+# =========================
 summary_today(){
   local f now; f="$(today_log_path)"; now="$(now_epoch)"; [[ -f "$f" ]] || return 0
-  awk -F, -v now="$now" '{
-    e=$1;a=$3;i=$4;n=$5
-    if(a=="START"){st[i]=e;nm[i]=n}
-    else if(a=="END" && (i in st)){sum[i]+=e-st[i];nm[i]=n;delete st[i]}
+  awk -F, -v now="$now" '
+  {
+    e=$1; a=$3; id=$4; n=$5
+    if(a=="START"){ st[id]=e; nm[id]=n }
+    else if(a=="END"){ if(id in st){ d=e-st[id]; if(d<0)d=0; base[id]+=d; nm[id]=n; delete st[id] } }
+    else if(a=="ADJ"){ adj[id]+=$6; if(!(id in nm)) nm[id]=n }
   }
   END{
-    for(i in st){run=now-st[i];if(run<0)run=0;sum[i]+=run;printf "RUNNING|%s|%s|%d\n",i,nm[i],run}
-    for(i in sum){printf "TOTAL|%d|%s|%s\n",sum[i],i,nm[i]}
+    # 実行中のIDは表示もする
+    for(id in st){
+      run=now-st[id]; if(run<0)run=0
+      printf "RUNNING|%s|%s|%d\n", id, nm[id], run
+    }
+    # TOTAL = base + run(そのIDのみ) + adj を 0 未満にしない
+    # （存在する全ID集合を作る）
+    for(id in nm) keys[id]=1
+    for(id in st) keys[id]=1
+    for(id in base) keys[id]=1
+    for(id in adj) keys[id]=1
+    for(id in keys){
+      b = (id in base)?base[id]:0
+      a = (id in adj)?adj[id]:0
+      if(id in st){ r=now-st[id]; if(r<0)r=0; b+=r }
+      t = b + a; if(t<0)t=0
+      printf "TOTAL|%d|%s|%s\n", t, id, nm[id]
+    }
   }' "$f"
 }
 
-# 月次集計（YYYY-MMディレクトリの *.log 合算）
+# =========================
+# 月次/年度 集計（ADJを加味し最終0未満にしない）
+# =========================
 aggregate_month(){
   local ym="$1" dir files
   dir="$(month_dir_for "$ym")"; [[ -d "$dir" ]] || return 0
-  shopt -s nullglob 2>/dev/null || true
-  files=("$dir"/*.log)
-  shopt -u nullglob 2>/dev/null || true
+  shopt -s nullglob 2>/dev/null || true; files=("$dir"/*.log); shopt -u nullglob 2>/dev/null || true
   (( ${#files[@]} )) || return 0
-  awk -F, 'FNR==1{delete st}{
-    e=$1; a=$3; i=$4; nm=$5
-    if(a=="START"){st[i]=e; name[i]=nm}
-    else if(a=="END" && (i in st)){
-      dlt=e-st[i]; if(dlt<0)dlt=0; sum[i]+=dlt; name[i]=nm; delete st[i]
+  awk -F, '
+    FNR==1{delete st}
+    {
+      e=$1; a=$3; id=$4; nm=$5
+      if(a=="START"){st[id]=e; name[id]=nm}
+      else if(a=="END" && (id in st)){
+        d=e-st[id]; if(d<0)d=0; base[id]+=d; name[id]=nm; delete st[id]
+      } else if(a=="ADJ"){
+        adj[id]+=$6; if(!(id in name)) name[id]=nm
+      }
     }
-  } END{
-    for(i in sum)print "TASK|"sum[i]"|"i"|"name[i]
-  }' "${files[@]}"
+    END{
+      for(id in base){
+        b=base[id]; a=(id in adj)?adj[id]:0; t=b+a; if(t<0)t=0
+        print "TASK|"t"|"id"|"name[id]
+      }
+      for(id in adj){
+        if(!(id in base)){
+          t=adj[id]; if(t<0)t=0
+          print "TASK|"t"|"id"|"name[id]
+        }
+      }
+    }' "${files[@]}"
 }
 
-# 年度集計（FY=TM_FY_START_MONTH〜翌年の前月）
 aggregate_year_fy(){
   local fy="$1" sm="$2" months=() i m y ym
-  for ((i=0;i<12;i++)); do
-    m=$(( (sm-1+i)%12 + 1 ))
-    y=$fy; (( m<sm )) && y=$((fy+1))
-    printf -v ym '%04d-%02d' "$y" "$m"
-    months+=("$ym")
-  done
-
-  shopt -s nullglob 2>/dev/null || true
-  local files=() md
-  for ym in "${months[@]}"; do
-    md="$LOG_ROOT/$ym"
-    [[ -d "$md" ]] || continue
-    files+=("$md"/*.log)
-  done
-  shopt -u nullglob 2>/dev/null || true
-  (( ${#files[@]} )) || return 0
-
-  awk -F, 'FNR==1{delete st}{
-    e=$1; a=$3; i=$4; nm=$5
-    if(a=="START"){st[i]=e; name[i]=nm}
-    else if(a=="END" && (i in st)){
-      dlt=e-st[i]; if(dlt<0)dlt=0; sum[i]+=dlt; name[i]=nm; delete st[i]
+  for ((i=0;i<12;i++)); do m=$(( (sm-1+i)%12 + 1 )); y=$fy; (( m<sm )) && y=$((fy+1)); printf -v ym '%04d-%02d' "$y" "$m"; months+=("$ym"); done
+  shopt -s nullglob 2>/dev/null || true; local files=() md
+  for ym in "${months[@]}"; do md="$LOG_ROOT/$ym"; [[ -d "$md" ]] || continue; files+=("$md"/*.log); done
+  shopt -u nullglob 2>/dev/null || true; (( ${#files[@]} )) || return 0
+  awk -F, '
+    FNR==1{delete st}
+    {
+      e=$1; a=$3; id=$4; nm=$5
+      if(a=="START"){st[id]=e; name[id]=nm}
+      else if(a=="END" && (id in st)){
+        d=e-st[id]; if(d<0)d=0; base[id]+=d; name[id]=nm; delete st[id]
+      } else if(a=="ADJ"){
+        adj[id]+=$6; if(!(id in name)) name[id]=nm
+      }
     }
-  } END{
-    for(i in sum)print "TASK|"sum[i]"|"i"|"name[i]
-  }' "${files[@]}"
+    END{
+      for(id in base){
+        b=base[id]; a=(id in adj)?adj[id]:0; t=b+a; if(t<0)t=0
+        print "TASK|"t"|"id"|"name[id]
+      }
+      for(id in adj){
+        if(!(id in base)){
+          t=adj[id]; if(t<0)t=0
+          print "TASK|"t"|"id"|"name[id]
+        }
+      }
+    }' "${files[@]}"
 }
 
 # =========================
@@ -219,119 +200,72 @@ aggregate_year_fy(){
 # =========================
 __LAST_NAME=""; __LAST_NAME_ASCII=""
 
-render_header(){
-  printf '%s%sTASK TIMER  %s   %s%s\n' \
-    "$BOLD" "$C1" "$(date +%Y-%m-%d)" "$(date '+%H:%M:%S')" "$RESET"
-}
-
-render_big_task_name(){
-  local name="$1" art
+render_header(){ printf '%s%sTASK TIMER  %s   %s%s\n' "$BOLD" "$C1" "$(date +%Y-%m-%d)" "$(date '+%H:%M:%S')" "$RESET"; }
+render_big_task_name(){ local name="$1" art
   if [[ "$TM_BIG_TASK" != "0" ]] && have_figlet && ascii_only "$name"; then
-    if [[ "$__LAST_NAME" != "$name" || -z "$__LAST_NAME_ASCII" ]]; then
-      __LAST_NAME="$name"
-      __LAST_NAME_ASCII="$(figlet_text "$TM_FIGLET_FONT_NAME" "$name")"
-    fi
-    art="$(printf '%s\n' "$__LAST_NAME_ASCII" | awk '{print $0 "\033[K"}')"
-    printf '%s%s\n%s' "$C1" "$art" "$RESET"
+    if [[ "$__LAST_NAME" != "$name" || -z "$__LAST_NAME_ASCII" ]] ; then __LAST_NAME="$name"; __LAST_NAME_ASCII="$(figlet_text "$TM_FIGLET_FONT_NAME" "$name")"; fi
+    art="$(printf '%s\n' "$__LAST_NAME_ASCII" | awk '{print $0 "\033[K"}')"; printf '%s%s\n%s' "$C1" "$art" "$RESET"
   fi
 }
-
-render_big_time(){
-  local sec="$1" hms txt art
-  hms="$(format_hms "$sec")"
-  if have_figlet; then
-    txt="$hms"
-    if [[ "${TM_TIME_GAP:-0}" =~ ^[0-9]+$ ]] && (( TM_TIME_GAP>0 )); then
-      txt="$(space_chars "$hms" "$TM_TIME_GAP")"
-    fi
-    art="$(figlet_text "$TM_FIGLET_FONT_TIME" "$txt")"
-    art="$(printf '%s\n' "$art" | awk '{print $0 "\033[K"}')"
-    printf '%s%s\n%s' "$C2" "$art" "$RESET"
-  else
-    printf '%s%s%s\n' "$C2" "$hms" "$RESET"
-  fi
+render_big_time(){ local sec="$1" hms txt art; hms="$(format_hms "$sec")"
+  if have_figlet; then txt="$hms"; if [[ "${TM_TIME_GAP:-0}" =~ ^[0-9]+$ ]] && (( TM_TIME_GAP>0 )); then txt="$(space_chars "$hms" "$TM_TIME_GAP")"; fi
+    art="$(figlet_text "$TM_FIGLET_FONT_TIME" "$txt")"; art="$(printf '%s\n' "$art" | awk '{print $0 "\033[K"}')"; printf '%s%s\n%s' "$C2" "$art" "$RESET"
+  else printf '%s%s%s\n' "$C2" "$hms" "$RESET"; fi
 }
 
-# 1行で「タスク名   累計」を整列表示（右列が端に寄りすぎない）
 render_today_totals(){
-  local lines sorted total=0
-  lines="$(summary_today || true)"
-
-  # 余白を詰める（先頭改行なし）
+  local lines sorted total=0; lines="$(summary_today || true)"
   printf '%s今日の合計(タスク別)%s\n' "$BOLD$C4" "$RESET"
-
-  # 列位置の算出
-  local cols left gap time_w time_col name_w
-  cols=$(term_cols)
-  left=2         # 左マージン
-  gap=2          # 名称と時間の最低ギャップ
-  time_w=8       # HH:MM:SS 幅
-  time_col=$(( cols - time_w - 2 ))   # デフォルトは右から2桁手前
-  (( time_col > 40 )) && time_col=40  # 右寄りになりすぎないよう最大40桁目
-  (( time_col < left + gap + 10 )) && time_col=$((left + gap + 10))  # 狭い端末対策
-  name_w=$(( time_col - left - gap ))
-  (( name_w < 10 )) && name_w=10
-
-  # 見出し（行クリアで残像排除）
-  printf '\033[2K'
-  printf '%*s%sタスク名%s' "$left" '' "$C4" "$RESET"
-  goto_col "$time_col"
-  printf '%s%*s%s\n' "$C4" "$time_w" '累計' "$RESET"
-
+  local cols left gap time_w time_col name_w; cols=$(term_cols); left=2; gap=2; time_w=8
+  time_col=$(( cols - time_w - 2 )); (( time_col > 40 )) && time_col=40; (( time_col < left + gap + 10 )) && time_col=$((left + gap + 10))
+  name_w=$(( time_col - left - gap )); (( name_w < 10 )) && name_w=10
+  printf '\033[2K'; printf '%*s%sタスク名%s' "$left" '' "$C4" "$RESET"; goto_col "$time_col"; printf '%s%*s%s\n' "$C4" "$time_w" '累計' "$RESET"
   [[ -z "$lines" ]] && { printf ' (なし)\n'; return; }
-  sorted="$(
-    while IFS='|' read -r tag sec _id name; do
-      [[ "$tag" == "TOTAL" ]] || continue
-      printf '%010d\t%s\n' "$sec" "$name"
-    done <<< "$lines" | sort -nr
-  )"
+  sorted="$( while IFS='|' read -r tag sec _id name; do [[ "$tag" == "TOTAL" ]] || continue; printf '%010d\t%s\n' "$sec" "$name"; done <<< "$lines" | sort -nr )"
   [[ -z "$sorted" ]] && { printf ' (なし)\n'; return; }
-
   while IFS=$'\t' read -r sp nm; do
     [[ -n "$sp" ]] || continue
     local s=$((10#$sp)); total=$((total+s))
     local nm_fit; nm_fit="$(fit_to_width "$nm" "$name_w")"
-    printf '\033[2K'
-    printf '%*s%s' "$left" '' "$nm_fit"
-    goto_col "$time_col"
-    printf "%*s\n" "$time_w" "$(format_hms "$s")"
+    printf '\033[2K'; printf '%*s%s' "$left" '' "$nm_fit"; goto_col "$time_col"; printf "%*s\n" "$time_w" "$(format_hms "$s")"
   done <<< "$sorted"
-
   printf '\n 合計: %s\n' "$(format_hms "$total")"
 }
 
-render_help(){
-  # ウォッチ中ヒントはシンプルに
-  printf '\n%sヒント:%s [e] タスク終了して退出 / [q] ウォッチ終了\n' "$C3" "$RESET"
-}
+render_help(){ printf '\n%sヒント:%s [s] タスク切替 / [e] タスク終了して退出 / [q] ウォッチ終了\n' "$C3" "$RESET"; }
 
 render_watch_frame(){
-  local lines runline id nm run
-  lines="$(summary_today || true)"
-  printf '%s' "$(render_header)"
-
+  local lines runline id nm run; lines="$(summary_today || true)"; printf '%s' "$(render_header)"
   runline="$(printf '%s\n' "$lines" | awk -F'|' '$1=="RUNNING"{print; exit}')"
-  if [[ -n "$runline" ]]; then
-    IFS='|' read -r _ id nm run <<< "$runline"
-    printf '\n%s進行中:%s %s\n' "$C3" "$RESET" "$nm"
-    printf '%s' "$(render_big_task_name "$nm")"
-    printf '%s' "$(render_big_time "$run")"
-  else
-    printf '\n%s進行中のタスクはありません%s\n' "$C3" "$RESET"
-    printf '%s' "$(render_big_time 0)"
-  fi
-
-  printf '%s' "$(render_today_totals)"
-  printf '%s' "$(render_help)"
+  if [[ -n "$runline" ]]; then IFS='|' read -r _ id nm run <<< "$runline"; printf '\n%s進行中:%s %s\n' "$C3" "$RESET" "$nm"; printf '%s' "$(render_big_task_name "$nm")"; printf '%s' "$(render_big_time "$run")"
+  else printf '\n%s進行中のタスクはありません%s\n' "$C3" "$RESET"; printf '%s' "$(render_big_time 0)"; fi
+  printf '%s' "$(render_today_totals)"; printf '%s' "$(render_help)"
 }
 
 # =========================
-# 操作（開始/終了/集計）
+# 操作
 # =========================
-load_tasks_file(){
-  if [[ ! -f "$TASKS_FILE" ]]; then err "タスクリストが見つかりません: $TASKS_FILE"; exit 1; fi
+load_tasks_file(){ if [[ ! -f "$TASKS_FILE" ]]; then err "タスクリストが見つかりません: $TASKS_FILE"; exit 1; fi
   mapfile -t TASKS < <(awk 'BEGIN{FS="\n"} !/^\s*$/ && $0!~/^\s*#/ {print}' "$TASKS_FILE")
   (( ${#TASKS[@]} )) || { err "tasks.txt に有効なタスクがありません"; exit 1; }
+}
+
+last_task_today(){ local f; f="$(today_log_path)"; [[ -f "$f" ]] || return 0
+  awk -F, '$3=="START"||$3=="END"{id=$4;nm=$5} END{if(id!="")printf "%s|%s\n",id,nm}' "$f"
+}
+
+resolve_name_for_id(){ local id="$1" name=""; name="$(awk -F, -v tid="$id" '$4==tid{n=$5} END{print n}' "$(today_log_path)" 2>/dev/null || true)"
+  if [[ -z "$name" ]]; then load_tasks_file; local idx=$((id-1)); name="${TASKS[$idx]:-ID:$id}"; fi; printf '%s\n' "$name"; }
+
+# ぶら下がりを（新規ID以外）確実に終了
+end_all_running_except(){
+  local keep_id="${1:-}"
+  local runs; runs="$(running_list_today || true)"
+  [[ -z "$runs" ]] && return 0
+  while IFS='|' read -r rid rname rst; do
+    [[ "$rid" == "$keep_id" ]] && continue
+    append_log "END" "$rid" "$rname"
+  done <<< "$runs"
 }
 
 start_task(){
@@ -340,214 +274,151 @@ start_task(){
   if [[ -z "$choice" ]]; then
     printf '%s%sタスク一覧（番号で選択）%s\n' "$BOLD" "$C1" "$RESET"
     local i; for i in "${!TASKS[@]}"; do printf ' %2d) %s\n' "$((i+1))" "${TASKS[$i]}"; done
-    printf '\n番号を選択 (qで中止): '
-    read -r choice || exit 1
+    printf '\n番号を選択 (qで中止): '; read -r choice || exit 1
     [[ "$choice" == q || "$choice" == Q ]] && exit 0
   fi
   [[ "$choice" =~ ^[0-9]+$ ]] || { err "番号を入力してください"; exit 1; }
   local idx=$((choice-1)); (( idx>=0 && idx<${#TASKS[@]} )) || { err "範囲外の番号です"; exit 1; }
   local id="$choice" name="${TASKS[$idx]}"
 
-  local cur; cur="$(current_running_today || true)"
-  if [[ -n "$cur" ]]; then
-    local cid cname _st; IFS='|' read -r cid cname _st <<< "$cur"
-    if [[ "$cid" != "$id" ]]; then
-      printf '%s他に進行中のタスクがあります:%s %s (ID:%s)\n' "$CERR" "$RESET" "$cname" "$cid"
-      read -r -p "終了して切り替えますか? [y/N]: " ans
-      if [[ "$ans" =~ ^[Yy]$ ]]; then
-        append_log "END" "$cid" "$cname"
-      else
-        printf '中止しました\n'; exit 1
-      fi
-    else
-      info "同じタスク(ID:$id)が進行中です。開始はスキップします。"
-      exec "$0" -w
-    fi
-  fi
+  # ここで確実に既存の実行中を閉じる（同一IDはスキップ）
+  end_all_running_except "$id"
 
-  append_log "START" "$id" "$name"
-  printf '%s開始: %s%s\n' "$C2" "$name" "$RESET"
-  exec "$0" -w
+  append_log "START" "$id" "$name"; printf '%s開始: %s%s\n' "$C2" "$name" "$RESET"; exec "$0" -w
 }
 
 end_task(){
-  local cur; cur="$(current_running_today || true)"
-  [[ -z "$cur" ]] && { info "進行中のタスクはありません"; exit 0; }
-  local id name st; IFS='|' read -r id name st <<< "$cur"
-  append_log "END" "$id" "$name"
-  local el=$(( $(now_epoch) - st ))
-  printf '%s終了: %s （%s）%s\n' "$C2" "$name" "$(format_hms "$el")" "$RESET"
+  local runs; runs="$(running_list_today || true)"
+  [[ -z "$runs" ]] && { info "進行中のタスクはありません"; exit 0; }
+  while IFS='|' read -r id name st; do
+    append_log "END" "$id" "$name"
+    local el=$(( $(now_epoch) - st ))
+    printf '%s終了: %s （%s）%s\n' "$C2" "$name" "$(format_hms "$el")" "$RESET"
+  done <<< "$runs"
+}
+
+adjust_minutes(){
+  local delta_str="${1:-}" id_in="${2:-}"
+  [[ "$delta_str" =~ ^[+-]?[0-9]+$ ]] || { err "補正は +N / -N （分）で指定してください（例: tm -a +5 2）"; exit 1; }
+  local delta_sec=$(( delta_str * 60 ))
+  local id name
+  if [[ -n "$id_in" ]]; then
+    id="$id_in"; name="$(resolve_name_for_id "$id")"
+  else
+    local cur; cur="$(current_running_today || true)"
+    if [[ -n "$cur" ]]; then IFS='|' read -r id name _st <<< "$cur"
+    else
+      local last; last="$(last_task_today || true)"
+      [[ -n "$last" ]] && { IFS='|' read -r id name <<< "$last"; }
+    fi
+  fi
+  [[ -z "${id:-}" ]] && { err "補正対象のタスクIDが特定できません。IDを明示してください（例: tm -a -3 2）"; exit 1; }
+  [[ -z "${name:-}" ]] && name="$(resolve_name_for_id "$id")"
+  append_adj "$id" "$name" "$delta_sec"
+  local sign mins; sign=$(( delta_sec >= 0 ? 1 : -1 )); mins=$(( (delta_sec*sign) / 60 ))
+  printf '%s補正: %s  に  %s%d分%s\n' "$C2" "$name" "$([[ $sign -gt 0 ]] && echo '+' || echo '-')" "$mins" "$RESET"
+}
+
+watch_switch_task(){
+  load_tasks_file
+  local STTY_SAVED; STTY_SAVED="$(stty -g 2>/dev/null || true)"
+  stty echo icanon time 0 min 1 2>/dev/null || true
+  tput clear 2>/dev/null || printf '\033[H\033[2J'
+  printf '%s%sタスク一覧（番号で選択）%s\n' "$BOLD" "$C1" "$RESET"
+  local i; for i in "${!TASKS[@]}"; do printf ' %2d) %s\n' "$((i+1))" "${TASKS[$i]}"; done
+  printf '\n番号を選択 (qで中止): '; local choice; read -r choice || choice=""
+  stty -echo -icanon time 0 min 0 2>/dev/null || true
+  [[ -z "$choice" || "$choice" == [Qq] ]] && return 0
+  [[ "$choice" =~ ^[0-9]+$ ]] || { return 0; }
+  local idx=$((choice-1)); (( idx>=0 && idx<${#TASKS[@]} )) || { return 0; }
+  local new_id="$choice" new_name="${TASKS[$idx]}"
+
+  # 既存の実行中は（選んだID以外）全て閉じる
+  end_all_running_except "$new_id"
+  append_log "START" "$new_id" "$new_name"
 }
 
 watch_loop(){
   set +e
-  tput smcup 2>/dev/null || true
-  tput civis 2>/dev/null || true
-
-  local STTY_ORIG; STTY_ORIG="$(stty -g 2>/dev/null || true)"
-  stty -echo -icanon time 0 min 0 2>/dev/null || true
-
-  cleanup(){
-    tput rmcup 2>/dev/null || true
-    tput cnorm 2>/dev/null || true
-    [[ -n "${STTY_ORIG:-}" ]] && stty "$STTY_ORIG" 2>/dev/null || true
-  }
+  tput smcup 2>/dev/null || true; tput civis 2>/dev/null || true
+  local STTY_ORIG; STTY_ORIG="$(stty -g 2>/dev/null || true)"; stty -echo -icanon time 0 min 0 2>/dev/null || true
+  cleanup(){ tput rmcup 2>/dev/null || true; tput cnorm 2>/dev/null || true; [[ -n "${STTY_ORIG:-}" ]] && stty "$STTY_ORIG" 2>/dev/null || true; }
   trap 'cleanup; exit 0' INT TERM
 
   tput clear 2>/dev/null || printf '\033[H\033[2J'
   while :; do
-    local frame; frame="$(render_watch_frame)"
-    screen_present "$frame"
-
+    local frame; frame="$(render_watch_frame)"; screen_present "$frame"
     local key
     if read -rsn1 -t "${TM_WATCH_INTERVAL}" key; then
       case "$key" in
-        e|E)
-          local cur2; cur2="$(current_running_today || true)"
-          if [[ -n "$cur2" ]]; then
-            local id name st; IFS='|' read -r id name st <<< "$cur2"
-            append_log "END" "$id" "$name"
-            local el=$(( $(now_epoch) - st ))
-            cleanup
-            printf '\n%s終了: %s （%s）%s\n' "$C2" "$name" "$(format_hms "$el")" "$RESET"
-          else
-            cleanup
-          fi
-          return ;;
-        q|Q)
-          cleanup; return ;;
+        s|S) watch_switch_task ;;
+        e|E) end_task; cleanup; return ;;
+        q|Q) cleanup; return ;;
       esac
     fi
   done
 }
 
-# -------- 月次集計（タスク別のみ表示） --------
+# =========================
+# 月次/年度表示
+# =========================
 monthly_report(){
   local ym="${1:-$(date +%Y-%m)}"
-  if [[ ! "$ym" =~ ^[0-9]{4}-[0-9]{2}$ ]]; then
-    err "月の指定は YYYY-MM 形式で入力してください（例: tm -m 2025-08）"; exit 1
-  fi
-  local mdir; mdir="$(month_dir_for "$ym")"
-  if [[ ! -d "$mdir" ]]; then info "集計対象がありません: $mdir"; exit 0; fi
-
+  [[ "$ym" =~ ^[0-9]{4}-[0-9]{2}$ ]] || { err "月の指定は YYYY-MM 形式（例: tm -m 2025-08）"; exit 1; }
+  local mdir; mdir="$(month_dir_for "$ym")"; [[ -d "$mdir" ]] || { info "集計対象がありません: $mdir"; exit 0; }
   printf '%s%s %s%s\n' "$BOLD$C1" "$ym" "MONTHLY REPORT" "$RESET"
-  local lines; lines="$(aggregate_month "$ym" || true)"
-  [[ -z "$lines" ]] && { info "集計対象がありません"; exit 0; }
-
+  local lines; lines="$(aggregate_month "$ym" || true)"; [[ -z "$lines" ]] && { info "集計対象がありません"; exit 0; }
   printf '\n%sタスク別合計%s\n' "$BOLD$C4" "$RESET"
-
   local sorted total=0
-  sorted="$(
-    while IFS='|' read -r t s _i n; do
-      [[ "$t" == TASK ]] || continue
-      printf '%010d\t%s\n' "$s" "$n"
-    done <<< "$lines" | sort -nr
-  )"
+  sorted="$( while IFS='|' read -r t s _i n; do [[ "$t" == TASK ]] || continue; printf '%010d\t%s\n' "$s" "$n"; done <<< "$lines" | sort -nr )"
   [[ -z "$sorted" ]] && { info "集計対象がありません"; exit 0; }
-
   declare -a TASKS_SUM=()
-  while IFS=$'\t' read -r sp nm; do
-    [[ -n "$sp" ]] || continue
-    local s=$((10#$sp)); total=$((total+s))
-    TASKS_SUM+=("$s|$nm")
-  done <<< "$sorted"
-
+  while IFS=$'\t' read -r sp nm; do [[ -n "$sp" ]] || continue; local s=$((10#$sp)); total=$((total+s)); TASKS_SUM+=("$s|$nm"); done <<< "$sorted"
   local table="タスク名\t累計\t割合\tIndicator\n"
   if (( total>0 )); then
     local _bar="$TM_BAR_WIDTH" entry
-    for entry in "${TASKS_SUM[@]}"; do
-      IFS='|' read -r s nm <<< "$entry"
-      local perc=$(( s*100/total ))
-      local fill=$(( s*_bar/total ))
-      local bar space
-      printf -v bar '%*s' "$fill" ''; bar=${bar// /#}
-      printf -v space '%*s' "$((_bar-fill))" ''
+    for entry in "${TASKS_SUM[@]}"; do IFS='|' read -r s nm <<< "$entry"
+      local perc=$(( s*100/total )); local fill=$(( s*_bar/total )); local bar space; printf -v bar '%*s' "$fill" ''; bar=${bar// /#}; printf -v space '%*s' "$((_bar-fill))" ''
       table+="${nm}\t$(format_hms "$s")\t${perc}%\t[${bar}${space}]\n"
     done
   fi
-
-  if have_column; then
-    printf '%b' "$table" | column -t -s $'\t'
-  else
-    printf '%b' "$table"
-  fi
+  if have_column; then printf '%b' "$table" | column -t -s $'\t'; else printf '%b' "$table"; fi
   printf '\n 合計: %s\n' "$(format_hms "$total")"
 }
 
-# -------- 年度集計（タスク別のみ表示） --------
 yearly_report(){
   local fy="${1:-}" sm="$TM_FY_START_MONTH"
-  # デフォルトFY決定（今月が開始月以上なら今年、それ以外は前年）
-  if [[ -z "$fy" ]]; then
-    local curY curM; curY=$(date +%Y); curM=$(date +%m)
-    if (( 10#$curM >= 10#$sm )); then fy="$curY"; else fy=$((curY-1)); fi
-  fi
-  if [[ ! "$fy" =~ ^[0-9]{4}$ ]]; then
-    err "年度の指定は YYYY 形式で入力してください（例: tm -y 2024）"; exit 1
-  fi
-  if (( sm < 1 || sm > 12 )); then
-    err "TM_FY_START_MONTH は 1〜12 を指定してください（現在: $sm）"; exit 1
-  fi
-
-  # 表示用の期間（YYYY-MM 〜 翌年の前月）
-  local startYM endY endM endYM
-  printf -v startYM '%04d-%02d' "$fy" "$sm"
-  if (( sm == 1 )); then endY=$fy; endM=12; else endY=$((fy+1)); endM=$((sm-1)); fi
-  printf -v endYM '%04d-%02d' "$endY" "$endM"
-
-  printf '%s%s 年度 REPORT%s\n' "$BOLD$C1" "$fy" "$RESET"
-  printf '%s期間:%s %s 〜 %s\n' "$C3" "$RESET" "$startYM" "$endYM"
-
-  local lines; lines="$(aggregate_year_fy "$fy" "$sm" || true)"
-  [[ -z "$lines" ]] && { info "集計対象がありません"; exit 0; }
-
+  if [[ -z "$fy" ]]; then local curY curM; curY=$(date +%Y); curM=$(date +%m); if (( 10#$curM >= 10#$sm )); then fy="$curY"; else fy=$((curY-1)); fi; fi
+  [[ "$fy" =~ ^[0-9]{4}$ ]] || { err "年度は YYYY で指定（例: tm -y 2024）"; exit 1; }
+  (( sm>=1 && sm<=12 )) || { err "TM_FY_START_MONTH は 1〜12（現在: $sm）"; exit 1; }
+  local startYM endY endM endYM; printf -v startYM '%04d-%02d' "$fy" "$sm"; if (( sm==1 )); then endY=$fy; endM=12; else endY=$((fy+1)); endM=$((sm-1)); fi; printf -v endYM '%04d-%02d' "$endY" "$endM"
+  printf '%s%s 年度 REPORT%s\n' "$BOLD$C1" "$fy" "$RESET"; printf '%s期間:%s %s 〜 %s\n' "$C3" "$RESET" "$startYM" "$endYM"
+  local lines; lines="$(aggregate_year_fy "$fy" "$sm" || true)"; [[ -z "$lines" ]] && { info "集計対象がありません"; exit 0; }
   printf '\n%sタスク別合計%s\n' "$BOLD$C4" "$RESET"
-
-  # 名前で合算（IDを跨いでも同名は束ねる）
   local merged total=0
-  merged="$(
-    printf '%s\n' "$lines" \
-      | awk -F'|' '$1=="TASK"{s[$4]+=$2} END{for(n in s)printf "%010d\t%s\n",s[n],n}' \
-      | sort -nr
-  )"
+  merged="$( printf '%s\n' "$lines" | awk -F'|' '$1=="TASK"{s[$4]+=$2} END{for(n in s)printf "%010d\t%s\n",s[n],n}' | sort -nr )"
   [[ -z "$merged" ]] && { info "集計対象がありません"; exit 0; }
-
   declare -a TASKS_SUM=()
-  while IFS=$'\t' read -r sp nm; do
-    [[ -n "$sp" ]] || continue
-    local s=$((10#$sp)); total=$((total+s))
-    TASKS_SUM+=("$s|$nm")
-  done <<< "$merged"
-
+  while IFS=$'\t' read -r sp nm; do [[ -n "$sp" ]] || continue; local s=$((10#$sp)); total=$((total+s)); TASKS_SUM+=("$s|$nm"); done <<< "$merged"
   local table="タスク名\t累計\t割合\tIndicator\n"
   if (( total>0 )); then
     local _bar="$TM_BAR_WIDTH" entry
-    for entry in "${TASKS_SUM[@]}"; do
-      IFS='|' read -r s nm <<< "$entry"
-      local perc=$(( s*100/total ))
-      local fill=$(( s*_bar/total ))
-      local bar space
-      printf -v bar '%*s' "$fill" ''; bar=${bar// /#}
-      printf -v space '%*s' "$((_bar-fill))" ''
+    for entry in "${TASKS_SUM[@]}"; do IFS='|' read -r s nm <<< "$entry"
+      local perc=$(( s*100/total )); local fill=$(( s*_bar/total )); local bar space; printf -v bar '%*s' "$fill" ''; bar=${bar// /#}; printf -v space '%*s' "$((_bar-fill))" ''
       table+="${nm}\t$(format_hms "$s")\t${perc}%\t[${bar}${space}]\n"
     done
   fi
-
-  if have_column; then
-    printf '%b' "$table" | column -t -s $'\t'
-  else
-    printf '%b' "$table"
-  fi
+  if have_column; then printf '%b' "$table" | column -t -s $'\t'; else printf '%b' "$table"; fi
   printf '\n 合計: %s\n' "$(format_hms "$total")"
 }
 
-# -------- ヘルプ --------
 usage(){
   cat <<USAGE
 ${BOLD}tm - タスクタイマー${RESET}
-  tm -w              当日の進行状況をウォッチ表示（[e] 現在タスク終了 / [q] ウォッチ終了）
+  tm -w              当日の進行状況をウォッチ表示（[s] 切替 / [e] 終了 / [q] 終了）
   tm -s [番号]       タスク開始（番号選択可）。開始後は自動でウォッチ。
-  tm -e              現在進行中のタスクを終了
+  tm -e              進行中のタスクを終了（複数ぶら下がりがあれば全て終了）
+  tm -a [+/-分] [ID] 当日の累計を分単位で補正（例: tm -a +5 2, tm -a -3）
   tm -m [YYYY-MM]    指定月の月次集計（例: tm -m 2025-08）。未指定は今月
   tm -y [YYYY]       指定年度の年度集計（例: tm -y 2024）。未指定は今年度
 環境変数:
@@ -557,13 +428,13 @@ ${BOLD}tm - タスクタイマー${RESET}
 USAGE
 }
 
-# -------- エントリポイント --------
 main(){
   local opt="${1:-}"; [[ -n "${opt:-}" ]] && shift || true
   case "${opt:-}" in
     -w|--watch) watch_loop ;;
     -s|--start) start_task "${1:-}" ;;
     -e|--end)   end_task ;;
+    -a|--adjust) adjust_minutes "${1:-}" "${2:-}" ;;
     -m|--month) monthly_report "${1:-}" ;;
     -y|--year)  yearly_report "${1:-}" ;;
     -h|--help|*) usage ;;
